@@ -1,5 +1,6 @@
 import asyncio
 from collections import Counter
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from itertools import pairwise
@@ -9,7 +10,14 @@ import pytest
 
 from vinci_scraper.client import make_client
 from vinci_scraper.config import Config
-from vinci_scraper.fetch import BACKOFF, MAX_ATTEMPTS, MAX_REDIRECTS, DisallowedURLError, Fetcher
+from vinci_scraper.fetch import (
+    BACKOFF,
+    MAX_ATTEMPTS,
+    MAX_REDIRECTS,
+    DisallowedURLError,
+    Fetcher,
+    RobotsDisallowedError,
+)
 
 CONFIG = Config.model_validate(
     {
@@ -23,12 +31,25 @@ CONFIG = Config.model_validate(
 URL = "https://www.polimi.it/studenti"
 
 
-def run(handler, *urls, interval=0.0, **kwargs):
-    """Fetch `urls` concurrently through a mock transport and return the responses."""
+def run(handler, *urls, interval=0.0, robots=404, **kwargs):
+    """Fetch `urls` concurrently through a mock transport and return the responses.
+
+    /robots.txt is answered with `robots` (a status, the file's text or a handler) and never
+    reaches `handler`.
+    """
+
+    def transport(request):
+        if request.url.path != "/robots.txt":
+            return handler(request)
+        if callable(robots):
+            return robots(request)
+        if isinstance(robots, str):
+            return httpx.Response(200, text=robots)
+        return httpx.Response(robots)
 
     async def main():
         # The production client (it follows redirects by default), on a mock transport.
-        client = make_client(CONFIG, transport=httpx.MockTransport(handler))
+        client = make_client(CONFIG, transport=httpx.MockTransport(transport))
         async with Fetcher(CONFIG, client, interval=interval, **kwargs) as fetcher:
             return await asyncio.gather(*(fetcher.fetch(url) for url in urls))
 
@@ -174,3 +195,52 @@ def test_redirect_loop_stops():
     with pytest.raises(httpx.TooManyRedirects):
         run(handler, URL)
     assert len(handler.requests) == MAX_REDIRECTS + 1
+
+
+def test_url_disallowed_by_robots_is_never_requested():
+    handler = replay(200)
+    robots = "User-agent: *\nDisallow: /studenti/private\n"
+    with pytest.raises(RobotsDisallowedError):
+        run(handler, f"{URL}/private/x", robots=robots)
+    run(handler, URL, robots=robots)
+    assert [str(request.url) for request in handler.requests] == [URL]
+
+
+def test_robots_is_read_once_per_host():
+    requests = []
+
+    async def robots(request):
+        requests.append(str(request.url))
+        await asyncio.sleep(0.01)  # the other first requests arrive while it is being read
+        return httpx.Response(404)
+
+    hosts = ["www.polimi.it", "www.sport.polimi.it"]
+    run(
+        lambda request: httpx.Response(200),
+        *(f"https://{h}/{i}" for h in hosts for i in range(3)),
+        robots=robots,
+    )
+    assert sorted(requests) == [f"https://{h}/robots.txt" for h in sorted(hosts)]
+
+
+def test_crawl_delay_spaces_requests():
+    starts = []
+
+    def handler(request):
+        starts.append(asyncio.get_running_loop().time())
+        return httpx.Response(200)
+
+    robots = "User-agent: *\nCrawl-delay: 0.05\n"
+    run(handler, *(f"{URL}/{i}" for i in range(3)), robots=robots)
+    assert all(b - a >= 0.045 for a, b in pairwise(starts))  # margin for timer resolution
+
+
+@pytest.mark.parametrize(
+    ("robots", "allowed"),
+    [(404, True), (403, True), (503, False), (httpx.ConnectTimeout("timed out"), False)],
+)
+def test_missing_robots_allows_all_unreachable_disallows_all(sleeps, robots, allowed):
+    handler = replay(200)
+    with nullcontext() if allowed else pytest.raises(RobotsDisallowedError):
+        run(handler, URL, robots=replay(*[robots] * MAX_ATTEMPTS))
+    assert len(handler.requests) == allowed
