@@ -237,19 +237,22 @@ class Fetcher:
             etag = response.headers.get("ETag")
             last_modified = response.headers.get("Last-Modified")  # an HTTP date, kept as sent
             content_hash = hashlib.sha256(response.content).hexdigest()  # body, not extracted text
-        self._log_db.execute(
-            "INSERT INTO fetch_log (run_id, url, status, error, elapsed_ms, bytes, etag,"
-            " last_modified, content_hash, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                self.run_id,
-                url,
-                status,
-                error,
-                elapsed_ms,
-                size,
-                etag,
-                last_modified,
-                content_hash,
-                _utc_now(),
-            ),
-        )
+        try:
+            self._log_db.execute(
+                "INSERT INTO fetch_log (run_id, url, status, error, elapsed_ms, bytes, etag,"
+                " last_modified, content_hash, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    self.run_id,
+                    url,
+                    status,
+                    error,
+                    elapsed_ms,
+                    size,
+                    etag,
+                    last_modified,
+                    content_hash,
+                    _utc_now(),
+                ),
+            )
+        except sqlite3.Error as exc:  # a missing log row must never break the crawl
+            print(f"warning: fetch_log row for {url} not written: {exc}")
