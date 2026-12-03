@@ -104,6 +104,7 @@ class Fetcher:
     """Polite HTTP fetcher. It owns its client: `async with Fetcher(config) as f: ...`.
 
     Given `log_db`, it logs every request to fetch_log under `run_id` (random if not given).
+    It never commits: the caller decides when to.
     """
 
     def __init__(
@@ -252,4 +253,3 @@ class Fetcher:
                 _utc_now(),
             ),
         )
-        self._log_db.commit()
