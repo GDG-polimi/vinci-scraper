@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 from collections import Counter
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from itertools import pairwise
@@ -11,7 +12,14 @@ import pytest
 from vinci_scraper import db
 from vinci_scraper.client import make_client
 from vinci_scraper.config import Config
-from vinci_scraper.fetch import BACKOFF, MAX_ATTEMPTS, MAX_REDIRECTS, DisallowedURLError, Fetcher
+from vinci_scraper.fetch import (
+    BACKOFF,
+    MAX_ATTEMPTS,
+    MAX_REDIRECTS,
+    DisallowedURLError,
+    Fetcher,
+    RobotsDisallowedError,
+)
 
 CONFIG = Config.model_validate(
     {
@@ -23,14 +31,28 @@ CONFIG = Config.model_validate(
     }
 )
 URL = "https://www.polimi.it/studenti"
+ROBOTS = "https://www.polimi.it/robots.txt"  # requested before every first page
 
 
-def run(handler, *urls, interval=0.0, **kwargs):
-    """Fetch `urls` concurrently through a mock transport and return the responses."""
+def run(handler, *urls, interval=0.0, robots=404, **kwargs):
+    """Fetch `urls` concurrently through a mock transport and return the responses.
+
+    /robots.txt is answered with `robots` (a status, the file's text or a handler) and never
+    reaches `handler`.
+    """
+
+    def transport(request):
+        if request.url.path != "/robots.txt":
+            return handler(request)
+        if callable(robots):
+            return robots(request)
+        if isinstance(robots, str):
+            return httpx.Response(200, text=robots)
+        return httpx.Response(robots)
 
     async def main():
         # The production client (it follows redirects by default), on a mock transport.
-        client = make_client(CONFIG, transport=httpx.MockTransport(handler))
+        client = make_client(CONFIG, transport=httpx.MockTransport(transport))
         async with Fetcher(CONFIG, client, interval=interval, **kwargs) as fetcher:
             return await asyncio.gather(*(fetcher.fetch(url) for url in urls))
 
@@ -189,7 +211,7 @@ def test_redirect_loop_stops():
 
 def test_responses_are_logged(conn):
     run(replay(httpx.Response(200, content=b"ciao")), URL, log_db=conn, run_id="r1")
-    row = conn.execute("SELECT * FROM fetch_log").fetchone()
+    row = conn.execute("SELECT * FROM fetch_log WHERE url != ?", (ROBOTS,)).fetchone()
     assert (row["run_id"], row["url"], row["status"], row["bytes"]) == ("r1", URL, 200, 4)
     fetched_at = datetime.strptime(row["fetched_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
     assert abs(datetime.now(UTC) - fetched_at) < timedelta(minutes=1)
@@ -198,7 +220,9 @@ def test_responses_are_logged(conn):
 def test_retries_and_redirects_are_logged(sleeps, conn):
     moved = httpx.Response(301, headers={"Location": "/new"})
     run(replay(503, moved, 200), URL, log_db=conn)
-    rows = conn.execute("SELECT url, status FROM fetch_log ORDER BY id").fetchall()
+    rows = conn.execute(
+        "SELECT url, status FROM fetch_log WHERE url != ? ORDER BY id", (ROBOTS,)
+    ).fetchall()
     assert [(row["url"], row["status"]) for row in rows] == [
         (URL, 503),
         (URL, 301),
@@ -210,7 +234,7 @@ def test_failed_requests_are_logged_then_raised(sleeps, conn):
     handler = replay(*[httpx.ConnectTimeout("timed out")] * MAX_ATTEMPTS)
     with pytest.raises(httpx.ConnectTimeout):
         run(handler, URL, log_db=conn)
-    rows = conn.execute("SELECT status, error FROM fetch_log").fetchall()
+    rows = conn.execute("SELECT status, error FROM fetch_log WHERE url != ?", (ROBOTS,)).fetchall()
     assert [tuple(row) for row in rows] == [(None, "ConnectTimeout: timed out")] * MAX_ATTEMPTS
 
 
@@ -220,7 +244,9 @@ def test_elapsed_time_is_logged(conn):
         return httpx.Response(200)
 
     run(slow, URL, log_db=conn)
-    (elapsed_ms,) = conn.execute("SELECT elapsed_ms FROM fetch_log").fetchone()
+    (elapsed_ms,) = conn.execute(
+        "SELECT elapsed_ms FROM fetch_log WHERE url != ?", (ROBOTS,)
+    ).fetchone()
     assert 45 <= elapsed_ms < 1000  # small margin for timer resolution
 
 
@@ -228,5 +254,56 @@ def test_etag_last_modified_and_hash_are_logged(conn):
     body = b"<html>studenti</html>"
     headers = {"ETag": '"v1"', "Last-Modified": "Wed, 18 Nov 2026 09:30:00 GMT"}
     run(replay(httpx.Response(200, content=body, headers=headers)), URL, log_db=conn)
-    row = conn.execute("SELECT etag, last_modified, content_hash FROM fetch_log").fetchone()
+    row = conn.execute(
+        "SELECT etag, last_modified, content_hash FROM fetch_log WHERE url != ?", (ROBOTS,)
+    ).fetchone()
     assert tuple(row) == ('"v1"', "Wed, 18 Nov 2026 09:30:00 GMT", hashlib.sha256(body).hexdigest())
+
+
+def test_url_disallowed_by_robots_is_never_requested():
+    handler = replay(200)
+    robots = "User-agent: *\nDisallow: /studenti/private\n"
+    with pytest.raises(RobotsDisallowedError):
+        run(handler, f"{URL}/private/x", robots=robots)
+    run(handler, URL, robots=robots)
+    assert [str(request.url) for request in handler.requests] == [URL]
+
+
+def test_robots_is_read_once_per_host():
+    requests = []
+
+    async def robots(request):
+        requests.append(str(request.url))
+        await asyncio.sleep(0.01)  # the other first requests arrive while it is being read
+        return httpx.Response(404)
+
+    hosts = ["www.polimi.it", "www.sport.polimi.it"]
+    run(
+        lambda request: httpx.Response(200),
+        *(f"https://{h}/{i}" for h in hosts for i in range(3)),
+        robots=robots,
+    )
+    assert sorted(requests) == [f"https://{h}/robots.txt" for h in sorted(hosts)]
+
+
+def test_crawl_delay_spaces_requests():
+    starts = []
+
+    def handler(request):
+        starts.append(asyncio.get_running_loop().time())
+        return httpx.Response(200)
+
+    robots = "User-agent: *\nCrawl-delay: 0.05\n"
+    run(handler, *(f"{URL}/{i}" for i in range(3)), robots=robots)
+    assert all(b - a >= 0.045 for a, b in pairwise(starts))  # margin for timer resolution
+
+
+@pytest.mark.parametrize(
+    ("robots", "allowed"),
+    [(404, True), (403, True), (503, False), (httpx.ConnectTimeout("timed out"), False)],
+)
+def test_missing_robots_allows_all_unreachable_disallows_all(sleeps, robots, allowed):
+    handler = replay(200)
+    with nullcontext() if allowed else pytest.raises(RobotsDisallowedError):
+        run(handler, URL, robots=replay(*[robots] * MAX_ATTEMPTS))
+    assert len(handler.requests) == allowed

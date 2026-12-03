@@ -10,6 +10,9 @@ delay the server asks for in Retry-After. Other responses (404 included) are nev
 
 Redirects are followed by hand: every hop is checked against the allowlist and waits for
 its host's turn like any other request.
+
+Each host's robots.txt is read once per Fetcher (so once per run) before its first request.
+URLs it disallows to our User-Agent are refused, and its Crawl-delay widens INTERVAL.
 """
 
 import asyncio
@@ -25,8 +28,9 @@ from typing import Self
 from urllib.parse import urlsplit
 
 import httpx
+from protego import Protego
 
-from vinci_scraper.client import make_client
+from vinci_scraper.client import BOT_NAME, make_client
 from vinci_scraper.config import Config
 
 CONCURRENCY_PER_HOST = 2
@@ -35,10 +39,15 @@ MAX_ATTEMPTS = 4
 BACKOFF = 2.0  # seconds before the first retry, doubled at each further one
 MAX_RETRY_AFTER = 120.0  # a longer Retry-After gives up instead of stalling the run
 MAX_REDIRECTS = 5
+_DISALLOW_ALL = "User-agent: *\nDisallow: /"
 
 
 class DisallowedURLError(ValueError):
     """The URL, or a redirect target, is outside the host allowlist (config/hosts.yaml)."""
+
+
+class RobotsDisallowedError(DisallowedURLError):
+    """robots.txt disallows the URL to our User-Agent."""
 
 
 def _retryable(status: int) -> bool:
@@ -74,6 +83,8 @@ class _HostGate:
         self.slots = asyncio.Semaphore(concurrency)
         self.interval = interval
         self._next_start = 0.0
+        self.robots: Protego | None = None  # read on the host's first request
+        self.robots_lock = asyncio.Lock()
 
     async def turn(self) -> None:
         """Wait for this request's start time, `interval` seconds after the previous one."""
@@ -133,6 +144,8 @@ class Fetcher:
         for _ in range(MAX_REDIRECTS + 1):
             if not self.config.is_allowed(url):
                 raise DisallowedURLError(url)
+            if not (await self._robots(url)).can_fetch(url, BOT_NAME):
+                raise RobotsDisallowedError(url)
             response = await self._get(url)
             if not response.has_redirect_location:
                 return response
@@ -140,6 +153,34 @@ class Fetcher:
         raise httpx.TooManyRedirects(
             f"more than {MAX_REDIRECTS} redirects", request=response.request
         )
+
+    async def _robots(self, url: str) -> Protego:
+        """The robots.txt of `url`'s host, read on first use. Then its Crawl-delay applies."""
+        parts = urlsplit(url)
+        gate = self._gates[parts.hostname]
+        async with gate.robots_lock:  # concurrent first requests read it only once
+            if gate.robots is None:
+                gate.robots = await self._read_robots(f"{parts.scheme}://{parts.netloc}/robots.txt")
+                if delay := gate.robots.crawl_delay(BOT_NAME):
+                    gate.interval = max(gate.interval, delay)
+        return gate.robots
+
+    async def _read_robots(self, url: str) -> Protego:
+        """Fetch and parse robots.txt as RFC 9309 says to.
+
+        A missing file (4xx) allows everything; an unreachable one (network errors, 429 or 5xx
+        after retries) disallows everything. Redirects are not followed: the file counts as
+        missing.
+        """
+        try:
+            response = await self._get(url)
+        except httpx.TransportError:
+            return Protego.parse(_DISALLOW_ALL)
+        if response.is_success:
+            return Protego.parse(response.text)
+        if _retryable(response.status_code):
+            return Protego.parse(_DISALLOW_ALL)
+        return Protego.parse("")
 
     async def _get(self, url: str) -> httpx.Response:
         """One request, retried on timeouts, network errors, 429 and 5xx."""
@@ -166,7 +207,7 @@ class Fetcher:
             await asyncio.sleep(self._backoff * 2 ** (attempt - 1) + random.random())
 
     async def _send(self, url: str) -> httpx.Response:
-        """The single place where a request leaves the crawler (hook for SCR-06 and SCR-07)."""
+        """The single place where a request leaves the crawler (hook for SCR-07)."""
         start = time.perf_counter()  # after the host's turn: only the request is timed
         try:
             response = await self._client.get(url, follow_redirects=False)
