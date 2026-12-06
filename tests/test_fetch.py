@@ -201,6 +201,24 @@ def test_disallowed_url_is_never_requested():
     assert handler.requests == []
 
 
+def test_any_path_fetches_outside_the_prefixes_but_not_other_hosts():
+    config = Config.model_validate(
+        {"crawler": {"contact": "x"}, "hosts": {"www.polimi.it": {"allow": [{"path": "/a"}]}}}
+    )
+    sitemap = "https://www.polimi.it/sitemap.xml"
+
+    async def main():
+        client = make_client(config, transport=httpx.MockTransport(lambda r: httpx.Response(200)))
+        async with Fetcher(config, client, interval=0) as fetcher:
+            with pytest.raises(DisallowedURLError):
+                await fetcher.fetch(sitemap)
+            with pytest.raises(DisallowedURLError):
+                await fetcher.fetch("https://example.org/sitemap.xml", any_path=True)
+            return await fetcher.fetch(sitemap, any_path=True)
+
+    assert asyncio.run(main()).status_code == 200
+
+
 def test_redirect_loop_stops():
     loop = httpx.Response(302, headers={"Location": "/loop"})
     handler = replay(*[loop] * (MAX_REDIRECTS + 1))
