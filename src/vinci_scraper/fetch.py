@@ -135,15 +135,17 @@ class Fetcher:
     async def __aexit__(self, *exc_info) -> None:
         await self._client.aclose()
 
-    async def fetch(self, url: str) -> httpx.Response:
+    async def fetch(self, url: str, *, any_path: bool = False) -> httpx.Response:
         """GET `url`, following redirects inside the allowlist.
+
+        `any_path` skips the path prefixes (host and robots.txt still apply), for sitemaps.
 
         Returns the last response, whatever its status, once retries are over. Raises
         DisallowedURLError for a URL or redirect outside the allowlist, httpx.TooManyRedirects,
         or the last attempt's httpx.TransportError if the host stays unreachable.
         """
         for _ in range(MAX_REDIRECTS + 1):
-            if not self.config.is_allowed(url):
+            if not self.config.is_allowed(url, any_path=any_path):
                 raise DisallowedURLError(url)
             if not (await self._robots(url)).can_fetch(url, BOT_NAME):
                 raise RobotsDisallowedError(url)

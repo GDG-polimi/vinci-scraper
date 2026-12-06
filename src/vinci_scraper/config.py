@@ -80,19 +80,25 @@ class Config(_Model):
                 raise ValueError(f"host must be a bare lowercase hostname: {name!r}")
         return value
 
-    def _resolve(self, url: str) -> tuple[HostConfig, Prefix] | None:
+    def _host(self, url: str) -> HostConfig | None:
+        """The config of `url`'s host, if it is an enabled allowlisted http(s) host."""
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             return None
         host = self.hosts.get(parts.hostname)
-        if host is None or not host.enabled:
-            return None
-        prefix = host.match(parts.path)
+        return host if host is not None and host.enabled else None
+
+    def _resolve(self, url: str) -> tuple[HostConfig, Prefix] | None:
+        host = self._host(url)
+        prefix = host and host.match(urlsplit(url).path)
         return (host, prefix) if prefix else None
 
-    def is_allowed(self, url: str) -> bool:
-        """True if `url` is on an enabled allowlisted host and inside an allowed prefix."""
-        return self._resolve(url) is not None
+    def is_allowed(self, url: str, *, any_path: bool = False) -> bool:
+        """True if `url` is on an enabled allowlisted host and inside an allowed prefix.
+
+        With `any_path`, only the host is checked (for sitemaps, which live outside the prefixes).
+        """
+        return (self._host(url) if any_path else self._resolve(url)) is not None
 
     def frequency_for(self, url: str) -> Frequency | None:
         """Re-crawl frequency for `url`, or None if it is not allowed."""
