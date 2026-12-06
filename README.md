@@ -89,6 +89,17 @@ Tables: `documents` (one row per page and language; IT and EN share a `doc_group
 `fetch_log` (every HTTP request). To change the schema, add a new
 `src/vinci_scraper/db/migrations/NNNN_*.sql` file. Never edit one that is already merged.
 
+### Crawling
+
+`vinci crawl` reads each host's `sitemaps` (child sitemaps included), keeps the URLs inside the
+allowed prefixes, and fetches them. Every request is logged to `fetch_log`. Pages are not stored
+yet.
+
+```bash
+uv run vinci crawl --host www.polimi.it --dry-run   # list the seed URLs, fetch no page
+uv run vinci crawl --host www.polimi.it --max-pages 20
+```
+
 ## Project layout
 
 ```
@@ -98,6 +109,7 @@ src/vinci_scraper/   the package; `vinci` CLI entry point in cli.py
   client.py          make_client(): httpx client with the identifying User-Agent
   fetch.py           Fetcher: per-host limits, retries, redirects checked against the allowlist
   canonical.py       canonical_url(), dedup_key() (no cHash), canonical_from_html() (rel=canonical)
+  sitemap.py         seed_urls(): in-scope page URLs from a host's sitemaps
   db/                SQLite connection + numbered SQL migrations
 tests/               pytest tests (no network access)
 .github/workflows/   CI (lint + tests on every PR) and project-board automation
