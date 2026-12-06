@@ -16,7 +16,11 @@ URLs it disallows to our User-Agent are refused, and its Crawl-delay widens INTE
 """
 
 import asyncio
+import hashlib
 import random
+import sqlite3
+import time
+import uuid
 from collections import defaultdict
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -64,6 +68,11 @@ def _retry_after(response: httpx.Response) -> float | None:
     return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
+def _utc_now() -> str:
+    """The current time as stored in the database, e.g. '2026-11-18T09:30:00Z'."""
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 class _HostGate:
     """Politeness state of one host: in-flight slots and the earliest next start.
 
@@ -92,7 +101,11 @@ class _HostGate:
 
 
 class Fetcher:
-    """Polite HTTP fetcher. It owns its client: `async with Fetcher(config) as f: ...`."""
+    """Polite HTTP fetcher. It owns its client: `async with Fetcher(config) as f: ...`.
+
+    Given `log_db`, it logs every request to fetch_log under `run_id` (random if not given).
+    It never commits: the caller decides when to.
+    """
 
     def __init__(
         self,
@@ -102,6 +115,8 @@ class Fetcher:
         concurrency: int = CONCURRENCY_PER_HOST,
         interval: float = INTERVAL,
         backoff: float = BACKOFF,
+        log_db: sqlite3.Connection | None = None,
+        run_id: str | None = None,
     ):
         self.config = config
         # One client for the whole run: connections are reused, and the per-host
@@ -111,6 +126,8 @@ class Fetcher:
         self._gates: defaultdict[str, _HostGate] = defaultdict(
             lambda: _HostGate(concurrency, interval)
         )
+        self._log_db = log_db
+        self.run_id = run_id or uuid.uuid4().hex
 
     async def __aenter__(self) -> Self:
         return self
@@ -192,4 +209,50 @@ class Fetcher:
 
     async def _send(self, url: str) -> httpx.Response:
         """The single place where a request leaves the crawler (hook for SCR-07)."""
-        return await self._client.get(url, follow_redirects=False)
+        start = time.perf_counter()  # after the host's turn: only the request is timed
+        try:
+            response = await self._client.get(url, follow_redirects=False)
+        except httpx.RequestError as exc:  # network errors, or a body that can't be decoded
+            self._log(url, start, error=f"{type(exc).__name__}: {exc}")
+            raise
+        self._log(url, start, response=response)
+        return response
+
+    def _log(
+        self,
+        url: str,
+        start: float,
+        *,
+        response: httpx.Response | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Add one fetch_log row for a request started at `start`, if there is a database."""
+        if self._log_db is None:
+            return
+        elapsed_ms = round((time.perf_counter() - start) * 1000)
+        status = size = etag = last_modified = content_hash = None
+        if response is not None:
+            status = response.status_code
+            size = len(response.content)
+            etag = response.headers.get("ETag")
+            last_modified = response.headers.get("Last-Modified")  # an HTTP date, kept as sent
+            content_hash = hashlib.sha256(response.content).hexdigest()  # body, not extracted text
+        try:
+            self._log_db.execute(
+                "INSERT INTO fetch_log (run_id, url, status, error, elapsed_ms, bytes, etag,"
+                " last_modified, content_hash, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    self.run_id,
+                    url,
+                    status,
+                    error,
+                    elapsed_ms,
+                    size,
+                    etag,
+                    last_modified,
+                    content_hash,
+                    _utc_now(),
+                ),
+            )
+        except sqlite3.Error as exc:  # a missing log row must never break the crawl
+            print(f"warning: fetch_log row for {url} not written: {exc}")
